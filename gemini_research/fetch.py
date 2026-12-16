@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,12 +55,70 @@ def classify_page(final_url: str, html: str) -> str:
     return "missing_report"
 
 
-SOURCES_READY_JS = """() => {
+# Counts only. Readiness is sources_ready(); do not compare used and max_index here.
+SOURCE_PROBE_JS = r"""() => {
+  const report = document.querySelector('#extended-response-markdown-content');
   const used = document.querySelectorAll('deep-research-source-lists .used-sources browse-web-item a[href]').length;
-  const idx = [...document.querySelectorAll('#extended-response-markdown-content sup[data-turn-source-index]')]
-    .map(s => +s.getAttribute('data-turn-source-index'));
-  return idx.length === 0 || used >= Math.max(...idx);
+  if (!report) return {max_index: null, used, plain: false};
+  const idx = [...report.querySelectorAll('sup[data-turn-source-index]')]
+    .map(s => +s.getAttribute('data-turn-source-index'))
+    .filter(n => Number.isFinite(n));
+  const excluded = node => {
+    for (let el = node.parentElement; el; el = el.parentElement) {
+      if (el.matches('code, pre, code-block, .katex, [data-math]')) return true;
+    }
+    return false;
+  };
+  const re = /\[\d+(?:\s*,\s*\d+)*\]/;
+  let plain = false;
+  const walker = document.createTreeWalker(report, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!excluded(n) && re.test(n.nodeValue)) { plain = true; break; }
+  }
+  return {max_index: idx.length ? Math.max(...idx) : null, used, plain};
 }"""
+SOURCE_WAIT_S = 30
+
+
+def sources_ready(max_index: int | None, used: int, plain: bool) -> bool:
+    """Ready when the used list covers the highest chip, or there is nothing to bind."""
+    if max_index is None:
+        return not plain
+    return used >= max_index
+
+
+def _wait_for_sources(page, timeout_s: float = SOURCE_WAIT_S) -> None:
+    """Poll SOURCE_PROBE_JS and log ready versus timeout. Capture continues either way."""
+    started = time.monotonic()
+    deadline = started + timeout_s
+    last = {"max_index": None, "used": 0, "plain": False}
+    ready = False
+    while True:
+        last = page.evaluate(SOURCE_PROBE_JS)
+        max_index = last.get("max_index")
+        covered = sources_ready(
+            None if max_index is None else int(max_index),
+            int(last.get("used") or 0),
+            bool(last.get("plain")),
+        )
+        if covered:
+            ready = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(200)
+    elapsed = time.monotonic() - started
+    if ready:
+        print(f"sources ready in {elapsed:.1f}s", file=sys.stderr)
+        return
+    if last.get("max_index") is None and last.get("plain"):
+        print("warning: prose has bracket citations but Gemini attached no source chips; "
+              f"capturing anyway ({elapsed:.1f}s)", file=sys.stderr)
+    else:
+        print("warning: source list does not cover every citation index; "
+              f"capturing anyway ({elapsed:.1f}s)", file=sys.stderr)
+
+
 SETTLED_JS = """() => {
   if (!/^\\/app\\/[0-9a-f]{8,}/.test(location.pathname)) return true;
   const r = document.querySelector('#extended-response-markdown-content');
@@ -116,10 +175,7 @@ def fetch(url: str, profile: Path = DEFAULT_PROFILE, headless: bool = False, tim
             if state != "ready":
                 raise FetchError(f"Report node not found at {page.url} (state: {state})")
             page.wait_for_selector(REPORT_SELECTOR + '[aria-busy="false"]', timeout=timeout_s * 1000)
-            try:
-                page.wait_for_function(SOURCES_READY_JS, timeout=30000)
-            except PWTimeout:
-                print("warning: source list does not cover every citation index; capturing anyway", file=sys.stderr)
+            _wait_for_sources(page)
             html = page.evaluate(CAPTURE_JS)
         finally:
             ctx.close()

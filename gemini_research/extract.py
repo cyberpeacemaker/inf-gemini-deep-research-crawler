@@ -10,16 +10,18 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 log = logging.getLogger(__name__)
 
 REPORT_SELECTOR = "#extended-response-markdown-content"
-SKIP_TAGS = {"button", "mat-icon", "gem-icon", "gem-icon-button", "sources-carousel-inline", "sources-carousel",
-             "script", "style", "img", "svg"}
+SKIP_TAGS = {"button", "mat-icon", "gem-icon", "gem-icon-button", "gem-popover", "sources-carousel-inline",
+             "sources-carousel", "script", "style", "img", "svg"}
 SKIP_CLASSES = {"cdk-visually-hidden", "code-block-decoration", "katex"}
 BLOCK_TAGS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "table", "blockquote", "hr",
               "pre", "code-block", "section"}
 TRANSPARENT_TAGS = {"span", "response-element", "link-block", "sup", "source-footnote", "div", "section",
-                    "code-block", "thead", "tbody", "tr", "td", "th", "sub", "u", "mark"}
+                    "code-block", "thead", "tbody", "tr", "td", "th", "sub", "u", "mark", "table-block"}
 FENCE_LANG = {"Splunk SPL": "spl", "YAML": "yaml"}
 TEXT_ESCAPE = re.compile(r"([\\*$`<])")
 INLINE_MATH_RE = re.compile(r"((?<!\\)\$[^$]+?(?<!\\)\$)")
+PLAIN_CITE_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_CITE_SKIP_TAGS = {"code", "pre", "code-block"}
 
 
 @dataclass
@@ -36,6 +38,8 @@ def extract(html: str) -> str:
         raise ValueError(f"{REPORT_SELECTOR} not found")
     for comment in report.find_all(string=lambda s: isinstance(s, Comment)):
         comment.extract()
+    if not report.select("source-footnote, sup[data-turn-source-index]") and has_plain_brackets(report):
+        log.warning("prose has bracket citations but Gemini attached no source chips; leaving them unlinked")
 
     lists = soup.select_one("deep-research-source-lists")
     used = _sources(lists, "used-sources") if lists is not None else []
@@ -89,6 +93,29 @@ def _sources(lists: Tag, cls: str) -> list[Source]:
         out.append(Source(title=_collapse(title.get_text(" ")) if title else domain_text or a["href"],
                           url=a["href"], domain=domain_text))
     return out
+
+
+def has_plain_brackets(node) -> bool:
+    """True when prose has [1] or [1, 2] outside code and KaTeX. `node` is HTML or a tag."""
+    if isinstance(node, str):
+        soup = BeautifulSoup(node, "lxml")
+        node = soup.select_one(REPORT_SELECTOR) or soup.body or soup
+    for text in node.find_all(string=True):
+        if not PLAIN_CITE_RE.search(str(text)) or _cite_text_excluded(text):
+            continue
+        return True
+    return False
+
+
+def _cite_text_excluded(text: NavigableString) -> bool:
+    for parent in text.parents:
+        if not isinstance(parent, Tag):
+            continue
+        if parent.name in _CITE_SKIP_TAGS:
+            return True
+        if "katex" in (parent.get("class") or []) or parent.has_attr("data-math"):
+            return True
+    return False
 
 
 def _link(s: Source) -> str:

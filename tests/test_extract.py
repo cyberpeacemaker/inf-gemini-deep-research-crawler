@@ -3,7 +3,7 @@ from collections import Counter
 
 from bs4 import BeautifulSoup
 
-from gemini_research.extract import extract
+from gemini_research.extract import extract, has_plain_brackets
 
 UI_STRINGS = ["Learn More", "Code snippet", "Download code", "Copy code", "Opens in a new window"]
 LEAKS = ["katex", "hljs", "source-footnote", "sources-carousel", "<!--", "&lt;", "&gt;", "&amp;", "Learn More",
@@ -185,3 +185,47 @@ def test_no_source_list_uses_plain_markers(nosources_md):
 def test_wrapper_document_same_output(nosources_html, nosources_md):
     wrapped = f"<html><body><nav>Sign in</nav>{nosources_html}<footer>x</footer></body></html>"
     assert extract(wrapped) == nosources_md
+
+
+def test_table_block_renders_without_warning(caplog):
+    html = """<div id="extended-response-markdown-content">
+      <table-block class="enable-luminous-table-block">
+        <div class="table-footer"><gem-popover class="ng-star-inserted"></gem-popover></div>
+        <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>
+      </table-block>
+    </div>"""
+    with caplog.at_level("WARNING", logger="gemini_research.extract"):
+        md = extract(html)
+    assert "| A | B |" in md and "| 1 | 2 |" in md
+    assert not caplog.records, [r.getMessage() for r in caplog.records]
+
+
+def test_unbound_brackets_stay_unlinked(caplog):
+    html = """<div id="extended-response-markdown-content"><p>Claim [1, 2] and [3].</p></div>
+    <deep-research-source-lists><div class="source-list unused-sources">
+      <browse-web-item><a href="https://example.com/a"></a>
+        <span data-test-id="sub-title">Other page</span>
+        <span data-test-id="domain-name">example.com</span>
+      </browse-web-item>
+    </div></deep-research-source-lists>"""
+    with caplog.at_level("WARNING", logger="gemini_research.extract"):
+        md = extract(html)
+    assert "Claim [1, 2] and [3]." in md
+    assert "[^" not in md
+    assert "https://example.com/a" in md
+    assert any("no source chips" in r.getMessage() for r in caplog.records)
+
+    chipped = """<div id="extended-response-markdown-content">
+      <p>Claim [9]<sup data-turn-source-index="1"></sup></p></div>"""
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gemini_research.extract"):
+        extract(chipped)
+    assert not caplog.records, [r.getMessage() for r in caplog.records]
+
+
+def test_plain_brackets_skip_code_and_katex():
+    assert not has_plain_brackets('<p>see <code>[200]</code> and <pre>[3]</pre></p>')
+    katex = ('<span class="math-inline" data-math="[0,1]">'
+             '<span class="katex"><span class="katex-mathml">[0,1]</span></span></span>')
+    assert not has_plain_brackets(katex)
+    assert has_plain_brackets("<p>Claim [1, 2] and [3].</p>")

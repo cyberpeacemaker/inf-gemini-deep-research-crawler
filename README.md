@@ -62,7 +62,7 @@ The profile directory holds your Google session cookies. It is outside the repo 
 ## How the capture maps to markdown
 
 - The report prose is in `#extended-response-markdown-content`. The bibliography is in the sibling `deep-research-source-lists`: `.used-sources` for cited sources and `.unused-sources` for sources consulted but not cited.
-- Each citation is an empty `sup[data-turn-source-index=N]`. N points to entry N of the used-sources list, counting from 1. It becomes `[^N]`, and `[^N]: [title](url) (domain)` is added under `## Sources`. If a capture has no source list, markers become plain `[N]` and no URLs are invented.
+- Each citation is an empty `sup[data-turn-source-index=N]`. N points to entry N of the used-sources list, counting from 1. It becomes `[^N]`, and `[^N]: [title](url) (domain)` is added under `## Sources`. If a capture has no source list, markers become plain `[N]` and no URLs are invented. A `table-block` is chrome around a normal table, and plain `[n]` text with no citation chips stays unlinked.
 - Math comes from the `data-math` attribute (entity-decoded). The KaTeX markup is dropped.
 - Code comes from `pre code[data-test-id=code-content]`. The labels `Splunk SPL` and `YAML` map to the `spl` and `yaml` fence tags; other labels get no tag.
 - Carousels, buttons, icons, images, SVGs, and screen-reader-only text are dropped. Any unknown tag is rendered through its children and logs a warning.
