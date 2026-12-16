@@ -15,6 +15,11 @@ This is an unofficial exporter. Gemini's DOM can change and break the selectors 
 
 Gemini only serves the report to a signed-in browser. Signed out, `https://gemini.google.com/app/<id>` redirects to `/app`, so a plain HTTP fetch cannot work.
 
+## Background
+
+1. Gemini deep research 似乎沒有原生html輸出的選項。透過各種其他輸出轉檔，都有出錯的情形(EX: copied content lacking of citation, md 沒有正確inline citation, html沒有正確把formulate轉成圖片，且圖片也不是理想格式, etc)
+2. 原生browser rendered的html也不算理想，formulate是用排版不是latex格式，citation沒有直接對應
+
 ## Setup
 
 Python 3.12 or newer.
@@ -37,6 +42,7 @@ This needs Google Chrome installed. Playwright drives it through `channel="chrom
 
 # Capture and convert. Writes out\<conversation-id>\{raw.html,report.md,report.html,meta.json}
 .\.venv\Scripts\python.exe -m gemini_research fetch "https://gemini.google.com/app/<conversation-id>"
+# python -m gemini_research fetch "https://gemini.google.com/app/<conversation-id>"
 
 # Re-convert a saved capture offline
 .\.venv\Scripts\python.exe -m gemini_research convert out\<conversation-id>\raw.html
