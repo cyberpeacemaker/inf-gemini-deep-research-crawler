@@ -3,6 +3,7 @@ import re
 import pytest
 from bs4 import BeautifulSoup
 
+from gemini_research.extract import extract
 from gemini_research.render import render
 
 
@@ -16,11 +17,25 @@ def nosources_page(nosources_md):
     return render(nosources_md)
 
 
+def _href_scheme(href: str) -> str:
+    return href.split(":", 1)[0].lower() if ":" in href else ""
+
+
+def assert_inert(page: str) -> None:
+    soup = BeautifulSoup(page, "lxml")
+    assert not soup.select("[onerror], [onload]")
+    assert not soup.select("img[src^='http'], img[src^='https']")
+    for tag in soup.select("[href]"):
+        scheme = _href_scheme(tag["href"])
+        assert scheme not in {"javascript", "data"}, tag["href"]
+
+
 def test_offline(live_page):
     soup = BeautifulSoup(live_page, "lxml")
     assert not soup.select("link[href], script[src]")
     for style in soup.find_all("style"):
         assert not re.search(r"url\((?!data:)", style.get_text()), "external url() in CSS"
+    assert_inert(live_page)
 
 
 def test_katex_inlined(live_page):
@@ -79,6 +94,49 @@ def test_toc_strips_citations():
     assert [a.get_text() for a in links] == ["Heading one", "Rate \\lambda"]
     assert links[0]["href"] == "#heading-one"
     assert soup.find(id="heading-one").select_one("sup.cite a[href='#src-1']")
+
+
+def test_hostile_report_is_inert():
+    html = """<html><head>
+      <meta name="gemini-source-url" content="JavaScript:alert(1)">
+      <meta name="gemini-page-title" content="T">
+      </head><body>
+      <div id="extended-response-markdown-content"><p>See
+        <span class="math-inline" data-math="x$![](https://evil.test/p.png)"></span>
+        <span class="math-inline" data-math="x$[t](javascript:alert(1))"></span>
+        <a href="https://safe.example/a">x](https://evil.test/z)</a></p></div>
+      <deep-research-source-lists><div class="source-list used-sources">
+        <browse-web-item><a href="https://ex.com/a"></a>
+          <span data-test-id="sub-title">&lt;img src=x onerror=alert(1)&gt;</span>
+          <span data-test-id="domain-name">ex.com</span>
+        </browse-web-item>
+      </div></deep-research-source-lists>
+    </body></html>"""
+    page = render(extract(html))
+    assert_inert(page)
+    soup = BeautifulSoup(page, "lxml")
+    assert soup.find("img") is None
+    assert soup.select_one('a[href="https://safe.example/a"]')
+    assert not soup.select_one('a[href^="JavaScript:"], a[href^="javascript:"]')
+    data = render('---\nsource_url: "data:text/html,<script>alert(1)</script>"\n---\n\n# T\n')
+    assert_inert(data)
+    assert 'href="data:' not in data.lower()
+
+
+def test_equation_label_is_not_markup():
+    page = render('$$\nx\n$$ ("><svg/onload=alert(1)>)\n')
+    soup = BeautifulSoup(page, "lxml")
+    assert soup.find("svg") is None
+    assert not soup.select("[onload]")
+    assert 'id=""><svg' not in page
+
+
+def test_two_block_cell_has_br():
+    html = """<div id="extended-response-markdown-content"><table>
+      <tr><td><p>one</p><p>two</p></td></tr>
+    </table></div>"""
+    soup = BeautifulSoup(render(extract(html)), "lxml")
+    assert soup.select_one("td br")
 
 
 def test_citations_without_sources(nosources_page):

@@ -223,6 +223,98 @@ def test_unbound_brackets_stay_unlinked(caplog):
     assert not caplog.records, [r.getMessage() for r in caplog.records]
 
 
+def test_hostile_source_text_is_escaped():
+    html = """<div id="extended-response-markdown-content"><p>See
+      <a href="javascript:alert(1)">click</a>
+      <a href="https://safe.example/a">x](https://evil.test/z)</a>
+      <a href="JavaScript:alert(1)">js</a></p></div>
+    <deep-research-source-lists><div class="source-list used-sources">
+      <browse-web-item><a href="https://ex.com/a"></a>
+        <span data-test-id="sub-title">&lt;img src=x onerror=alert(1)&gt;</span>
+        <span data-test-id="domain-name">&lt;svg/onload=alert(1)&gt;</span>
+      </browse-web-item>
+    </div></deep-research-source-lists>"""
+    md = extract(html)
+    assert "](javascript:" not in md.lower()
+    assert r"[\<img src=x onerror=alert(1)>]" in md
+    assert r"(\<svg/onload=alert(1)>)" in md
+    assert "<img" not in md.replace("\\<", "")
+    assert r"\](https://evil.test/z)" in md
+    assert "](https://safe.example/a)" in md
+    assert "onerror" not in md.split("## Sources", 1)[0]
+
+
+def test_math_dollars_cannot_close():
+    html = """<div id="extended-response-markdown-content"><p>
+      <span class="math-inline" data-math="x$![](https://evil.test/p.png)"></span>
+      <span class="math-inline" data-math="x$[t](javascript:alert(1))"></span>
+    </p></div>"""
+    md = extract(html)
+    assert r"$x\$![](https://evil.test/p.png)$" in md
+    assert r"$x\$[t](javascript:alert(1))$" in md
+    cell = """<div id="extended-response-markdown-content"><table>
+      <tr><th>h</th></tr><tr><td><span class="math-inline" data-math="a$|b|"></span></td></tr>
+    </table></div>"""
+    assert r"$a\$\vert{}b\vert{}$" in extract(cell)
+
+
+def test_non_digit_citation_omitted():
+    html = """<div id="extended-response-markdown-content"><p>Hi
+      <sup data-turn-source-index="1&gt;&lt;img src=x onerror=alert(1)&gt;"></sup>
+    </p></div>
+    <deep-research-source-lists><div class="source-list used-sources">
+      <browse-web-item><a href="https://ex.com/a"></a>
+        <span data-test-id="sub-title">T</span>
+        <span data-test-id="domain-name">ex.com</span>
+      </browse-web-item>
+    </div></deep-research-source-lists>"""
+    md = extract(html)
+    assert "<img" not in md and "onerror" not in md
+    assert "[^1><" not in md
+
+
+def test_linkless_used_source_keeps_slot():
+    html = """<div id="extended-response-markdown-content"><p>A
+      <sup data-turn-source-index="1"></sup> B<sup data-turn-source-index="2"></sup></p></div>
+    <deep-research-source-lists><div class="source-list used-sources">
+      <browse-web-item><span data-test-id="sub-title">First</span></browse-web-item>
+      <browse-web-item><a href="https://second.example/p"></a>
+        <span data-test-id="sub-title">Second</span>
+        <span data-test-id="domain-name">second.example</span>
+      </browse-web-item>
+    </div></deep-research-source-lists>"""
+    md = extract(html)
+    line1 = next(l for l in md.splitlines() if l.startswith("[^1]: "))
+    line2 = next(l for l in md.splitlines() if l.startswith("[^2]: "))
+    assert line1.startswith("[^1]: First")
+    assert "](" not in line1
+    assert "https://second.example/p" in line2
+    assert "https://second.example/p" not in line1
+
+
+def test_code_fence_keeps_footnote_without_sources():
+    html = """<div id="extended-response-markdown-content">
+      <code-block><pre><code data-test-id="code-content">keep [^7] literal</code></pre></code-block>
+      <p>Note<sup data-turn-source-index="3"></sup></p>
+    </div>"""
+    md = extract(html)
+    assert "keep [^7] literal" in md
+    assert "Note[3]" in md
+    assert "Note[^3]" not in md
+
+
+def test_table_without_th_keeps_all_rows():
+    html = """<div id="extended-response-markdown-content"><table>
+      <tr><td>r1</td><td>r2</td></tr>
+      <tr><td>r3</td><td>r4</td></tr>
+    </table></div>"""
+    md = extract(html)
+    lines = [l for l in md.splitlines() if l.startswith("|")]
+    assert lines[1].startswith("| ---")
+    assert "r1" not in lines[0]
+    assert "r1" in lines[2] and "r3" in lines[3]
+
+
 def test_plain_brackets_skip_code_and_katex():
     assert not has_plain_brackets('<p>see <code>[200]</code> and <pre>[3]</pre></p>')
     katex = ('<span class="math-inline" data-math="[0,1]">'

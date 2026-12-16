@@ -9,9 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from bs4 import BeautifulSoup
+
 REPORT_SELECTOR = "#extended-response-markdown-content"
 DEFAULT_PROFILE = Path.home() / ".gemini-research" / "profile"
-CONVERSATION_RE = re.compile(r"^/app/([0-9a-f]{8,})")
+CONVERSATION_RE = re.compile(r"^/app/([0-9a-f]{8,128})/?$")
 
 CAPTURE_JS = """() => {
   const report = document.querySelector('#extended-response-markdown-content');
@@ -40,16 +42,21 @@ class Capture:
 
 
 def conversation_id(url: str) -> str | None:
-    match = CONVERSATION_RE.match(urlparse(url).path)
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.username or parsed.password:
+        return None
+    if parsed.hostname != "gemini.google.com" or parsed.port not in (None, 443):
+        return None
+    match = CONVERSATION_RE.match(parsed.path)
     return match.group(1) if match else None
 
 
 def classify_page(final_url: str, html: str) -> str:
     """Return 'ready', 'signed_out', or 'missing_report'."""
-    if 'id="extended-response-markdown-content"' in html:
-        return "ready"
     if conversation_id(final_url) is None:
         return "signed_out"
+    if BeautifulSoup(html, "lxml").select_one(REPORT_SELECTOR):
+        return "ready"
     if re.search(r'aria-label="Sign in"|>\s*Sign in\s*<', html):
         return "signed_out"
     return "missing_report"
@@ -87,27 +94,36 @@ def sources_ready(max_index: int | None, used: int, plain: bool) -> bool:
     return used >= max_index
 
 
-def _wait_for_sources(page, timeout_s: float = SOURCE_WAIT_S) -> None:
-    """Poll SOURCE_PROBE_JS and log ready versus timeout. Capture continues either way."""
-    started = time.monotonic()
+def _probe_signature(last: dict) -> tuple:
+    max_index = last.get("max_index")
+    return (
+        None if max_index is None else int(max_index),
+        int(last.get("used") or 0),
+        bool(last.get("plain")),
+    )
+
+
+def _wait_for_sources(page, timeout_s: float = SOURCE_WAIT_S, now=None, sleep=None) -> None:
+    """Poll until two identical covered samples, or the timeout. Capture continues either way."""
+    now = now or time.monotonic
+    pause = sleep or (lambda ms: page.wait_for_timeout(ms))
+    started = now()
     deadline = started + timeout_s
     last = {"max_index": None, "used": 0, "plain": False}
+    previous = None
     ready = False
     while True:
         last = page.evaluate(SOURCE_PROBE_JS)
-        max_index = last.get("max_index")
-        covered = sources_ready(
-            None if max_index is None else int(max_index),
-            int(last.get("used") or 0),
-            bool(last.get("plain")),
-        )
-        if covered:
+        signature = _probe_signature(last)
+        covered = sources_ready(*signature)
+        if covered and previous == signature:
             ready = True
             break
-        if time.monotonic() >= deadline:
+        previous = signature if covered else None
+        if now() >= deadline:
             break
-        page.wait_for_timeout(200)
-    elapsed = time.monotonic() - started
+        pause(200)
+    elapsed = now() - started
     if ready:
         print(f"sources ready in {elapsed:.1f}s", file=sys.stderr)
         return
@@ -148,39 +164,72 @@ def login(profile: Path = DEFAULT_PROFILE, chrome: Path | None = None) -> None:
     proc = subprocess.Popen([str(chrome or find_chrome()), f"--user-data-dir={profile}", "--no-first-run",
                              "https://gemini.google.com/app"])
     print("Sign in to Google in the Chrome window, then close that window.")
-    proc.wait()
+    code = proc.wait()
+    if code:
+        raise FetchError(f"Chrome exited with status {code}")
+
+
+def _require_conversation(final_url: str, requested: str) -> None:
+    found = conversation_id(final_url)
+    if found is None:
+        raise FetchError("Not signed in. Run: python -m gemini_research login", 2)
+    if found != requested:
+        raise FetchError(f"Landed on a different conversation at {final_url}")
+
+
+def _capture(page, url: str, timeout_s: int) -> str:
+    """Drive an already-open page. Settle timeout still falls through to classify_page."""
+    from playwright.sync_api import Error as PWError
+    from playwright.sync_api import TimeoutError as PWTimeout
+
+    requested = conversation_id(url)
+    if requested is None:
+        raise FetchError(f"Not a Gemini conversation URL: {url}")
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_s * 1000)
+    except PWError as e:
+        raise FetchError(f"Navigation failed: {e}") from e
+    _require_conversation(page.url, requested)
+    try:
+        page.wait_for_function(SETTLED_JS, timeout=timeout_s * 1000)
+    except PWTimeout:
+        pass
+    state = classify_page(page.url, page.content())
+    if state == "signed_out":
+        raise FetchError("Not signed in. Run: python -m gemini_research login", 2)
+    if state != "ready":
+        raise FetchError(f"Report node not found at {page.url} (state: {state})")
+    try:
+        page.wait_for_selector(REPORT_SELECTOR + '[aria-busy="false"]', timeout=timeout_s * 1000)
+    except PWError as e:
+        raise FetchError(f"Report did not finish loading: {e}") from e
+    _wait_for_sources(page)
+    _require_conversation(page.url, requested)
+    html = page.evaluate(CAPTURE_JS)
+    if not html:
+        raise FetchError("Report node disappeared before capture")
+    return html
 
 
 def fetch(url: str, profile: Path = DEFAULT_PROFILE, headless: bool = False, timeout_s: int = 120) -> Capture:
     if conversation_id(url) is None:
         raise FetchError(f"Not a Gemini conversation URL: {url}")
-    from playwright.sync_api import TimeoutError as PWTimeout
+    from playwright.sync_api import Error as PWError
     from playwright.sync_api import sync_playwright
 
     if not profile.exists():
         raise FetchError(f"Profile {profile} does not exist. Run: python -m gemini_research login", 2)
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(str(profile), channel="chrome", headless=headless,
-                                                   ignore_default_args=["--enable-automation"])
+        try:
+            ctx = p.chromium.launch_persistent_context(str(profile), channel="chrome", headless=headless,
+                                                       ignore_default_args=["--enable-automation"])
+        except PWError as e:
+            raise FetchError(f"Could not launch Chrome: {e}") from e
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto(url, wait_until="domcontentloaded")
-            try:
-                page.wait_for_function(SETTLED_JS, timeout=timeout_s * 1000)
-            except PWTimeout:
-                pass
-            state = classify_page(page.url, page.content())
-            if state == "signed_out":
-                raise FetchError("Not signed in. Run: python -m gemini_research login", 2)
-            if state != "ready":
-                raise FetchError(f"Report node not found at {page.url} (state: {state})")
-            page.wait_for_selector(REPORT_SELECTOR + '[aria-busy="false"]', timeout=timeout_s * 1000)
-            _wait_for_sources(page)
-            html = page.evaluate(CAPTURE_JS)
+            html = _capture(page, url, timeout_s)
         finally:
             ctx.close()
-    if not html:
-        raise FetchError("Report node disappeared before capture")
     return Capture(url=url, html=html)
 
 

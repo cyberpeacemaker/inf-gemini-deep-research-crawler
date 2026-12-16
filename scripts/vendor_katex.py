@@ -12,6 +12,17 @@ DEST = Path(__file__).resolve().parents[1] / "gemini_research" / "assets" / "kat
 KEEP = {"katex.min.js", "katex.min.css"}
 
 
+def font_destination(name: str, dest: Path) -> Path | None:
+    """Return dest/name when name is a woff2 under fonts/ and the path stays inside dest."""
+    if not name.startswith("fonts/") or not name.endswith(".woff2"):
+        return None
+    root = dest.resolve()
+    target = (dest / name).resolve()
+    if not target.is_relative_to(root):
+        return None
+    return target
+
+
 def main() -> int:
     data = urllib.request.urlopen(URL, timeout=60).read()
     (DEST / "fonts").mkdir(parents=True, exist_ok=True)
@@ -25,10 +36,10 @@ def main() -> int:
                 continue
             if name in KEEP:
                 target = DEST / Path(name).name
-            elif name.startswith("fonts/") and name.endswith(".woff2"):
-                target = DEST / name
             else:
-                continue
+                target = font_destination(name, DEST)
+                if target is None:
+                    continue
             target.write_bytes(tar.extractfile(member).read())
     (DEST / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
     print(f"KaTeX {VERSION} -> {DEST}")

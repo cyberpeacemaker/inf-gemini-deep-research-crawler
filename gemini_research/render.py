@@ -8,45 +8,73 @@ from functools import lru_cache
 from pathlib import Path
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_inline.state_inline import StateInline
 from mdit_py_plugins.anchors.index import slugify, unique_slug
 from mdit_py_plugins.dollarmath import dollarmath_plugin
+
+from gemini_research.extract import BR, http_href
 
 ASSETS = Path(__file__).parent / "assets"
 KATEX = ASSETS / "katex"
 DEF_RE = re.compile(r"^\[\^(\d+)\]: (.*)$")
-REF_RE = re.compile(r"\[\^(\d+)\]")
-FENCE_RE = re.compile(r"^\s*(`{3,}|\$\$)")
-CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
+CITE_INLINE_RE = re.compile(r"\[\^(\d+)\]")
 
 
 def render(md: str) -> str:
     meta, body = _split_front_matter(md)
     body, sources = _pop_definitions(body)
-    body = _link_citations(body, set(sources))
+    env = {"cite_known": set(sources)}
 
     parser = _parser()
-    tokens = parser.parse(body)
+    tokens = parser.parse(body, env)
     _set_heading_ids(tokens)
-    content = parser.renderer.render(tokens, parser.options, {})
+    content = parser.renderer.render(tokens, parser.options, env)
     content = _external_links_new_tab(content)
     if sources:
         items = "\n".join(
-            f'<li id="src-{n}" value="{n}">{_external_links_new_tab(parser.renderInline(text))}</li>'
+            f'<li id="src-{n}" value="{n}">{_external_links_new_tab(parser.renderInline(text, env))}</li>'
             for n, text in sources.items()
         )
         content += f'\n<ol class="sources">\n{items}\n</ol>\n'
+    content = content.replace(BR, "<br>")
 
     title = meta.get("title") or "Gemini Deep Research report"
     return _page(title, meta, _toc(tokens), content)
 
 
+def _cite_inline(state: StateInline, silent: bool) -> bool:
+    pos = state.pos
+    if pos + 4 > state.posMax or state.src[pos:pos + 2] != "[^":
+        return False
+    if pos > 0 and state.src[pos - 1] == "\\":
+        return False
+    match = CITE_INLINE_RE.match(state.src, pos)
+    if not match:
+        return False
+    if not silent:
+        token = state.push("cite", "sup", 0)
+        token.content = match.group(1)
+    state.pos = match.end()
+    return True
+
+
+def _render_cite(renderer, tokens, idx, options, env) -> str:
+    n = tokens[idx].content
+    if int(n) in env.get("cite_known", ()):
+        return f'<sup class="cite"><a href="#src-{n}">{n}</a></sup>'
+    return f'<sup class="cite">{n}</sup>'
+
+
 def _parser() -> MarkdownIt:
-    return (
-        MarkdownIt("commonmark", {"html": True})
+    parser = (
+        MarkdownIt("commonmark", {"html": False})
         .enable("table")
         .enable("strikethrough")
-        .use(dollarmath_plugin, double_inline=False)
+        .use(dollarmath_plugin, double_inline=False, allow_labels=False)
     )
+    parser.inline.ruler.before("link", "cite", _cite_inline)
+    parser.add_render_rule("cite", _render_cite)
+    return parser
 
 
 def _split_front_matter(md: str) -> tuple[dict, str]:
@@ -74,40 +102,6 @@ def _pop_definitions(body: str) -> tuple[str, dict[int, str]]:
     return "\n".join(kept), sources
 
 
-def _link_citations(body: str, known: set[int]) -> str:
-    def cite(m: re.Match) -> str:
-        n = int(m.group(1))
-        if n in known:
-            return f'<sup class="cite"><a href="#src-{n}">{n}</a></sup>'
-        return f'<sup class="cite">{n}</sup>'
-
-    def outside_code(line: str) -> str:
-        parts = CODE_SPAN_RE.split(line)
-        # split yields [text, ticks, code, text, ticks, code, ...]
-        out = []
-        for i, part in enumerate(parts):
-            kind = i % 3
-            if kind == 0:
-                out.append(REF_RE.sub(cite, part))
-            elif kind == 1:
-                out.append(part)
-            else:
-                out.append(part + parts[i - 1])
-        return "".join(out)
-
-    lines, fence = [], None
-    for line in body.splitlines():
-        m = FENCE_RE.match(line)
-        if fence is None and m:
-            fence = m.group(1)
-        elif fence is not None and line.strip() == fence:
-            fence = None
-        elif fence is None:
-            line = outside_code(line)
-        lines.append(line)
-    return "\n".join(lines)
-
-
 def _external_links_new_tab(content: str) -> str:
     return re.sub(r'<a href="(https?://[^"]+)"', r'<a href="\1" target="_blank" rel="noopener"', content)
 
@@ -117,6 +111,8 @@ def _heading_text(inline, math: bool = False) -> str:
     kinds = ("text", "code_inline", "math_inline") if math else ("text", "code_inline")
     out, in_cite = [], False
     for child in inline.children:
+        if child.type == "cite":
+            continue
         if child.type == "html_inline":
             in_cite = child.content.startswith('<sup class="cite"') or (in_cite and child.content != "</sup>")
         elif child.type in kinds and not in_cite:
@@ -164,7 +160,11 @@ def _page(title: str, meta: dict, toc: str, content: str) -> str:
     source = meta.get("source_url")
     info = []
     if source:
-        info.append(f'Source: <a href="{esc(source)}" target="_blank" rel="noopener">{esc(source)}</a>')
+        href = http_href(str(source))
+        if href:
+            info.append(f'Source: <a href="{esc(href)}" target="_blank" rel="noopener">{esc(href)}</a>')
+        else:
+            info.append(f"Source: {esc(str(source))}")
     if meta.get("captured_at"):
         info.append(f"Captured: {esc(meta['captured_at'])}")
     header = f'<header class="meta">{" &middot; ".join(info)}</header>' if info else ""

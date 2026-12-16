@@ -51,6 +51,8 @@ This needs Google Chrome installed. Playwright drives it through `channel="chrom
 .\.venv\Scripts\python.exe -m gemini_research index
 ```
 
+`fetch` only opens `https://gemini.google.com/app/<conversation-id>` (optional trailing slash). Any other scheme, host, or path exits 1 and does not launch Chrome.
+
 ### Report index
 
 `out\reports-index.html` lists every report under `out\`, newest first. Each entry shows a readable title (the Gemini page title without the " - Google Gemini" suffix) that links to its `report.html`, followed by the full report title, the conversation id, the capture date, the number of cited sources and a link to the Gemini conversation. `fetch` refreshes it after each capture. After `convert`, run `index` yourself. Pass a path to index a different output root. `out\` is gitignored, so the index and the reports stay on your machine; move or zip `out\` as a whole to keep the links working.
@@ -58,7 +60,7 @@ This needs Google Chrome installed. Playwright drives it through `channel="chrom
 `fetch` exit codes:
 
 - `0`: success.
-- `1`: bad URL, or the report was not found.
+- `1`: bad URL, the report was not found, or the page did not finish loading (navigation or selector timeout).
 - `2`: not signed in. Run `login`.
 
 Add `--headless` to hide the window, and `--raw-only` to skip the conversion.

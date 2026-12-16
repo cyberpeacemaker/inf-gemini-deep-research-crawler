@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
@@ -18,8 +19,11 @@ BLOCK_TAGS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", 
 TRANSPARENT_TAGS = {"span", "response-element", "link-block", "sup", "source-footnote", "div", "section",
                     "code-block", "thead", "tbody", "tr", "td", "th", "sub", "u", "mark", "table-block"}
 FENCE_LANG = {"Splunk SPL": "spl", "YAML": "yaml"}
-TEXT_ESCAPE = re.compile(r"([\\*$`<])")
-INLINE_MATH_RE = re.compile(r"((?<!\\)\$[^$]+?(?<!\\)\$)")
+TEXT_ESCAPE = re.compile(r"([\\*$`<~_])")
+INLINE_MATH_RE = re.compile(r"((?<!\\)\$(?:\\.|[^$\\])+?(?<!\\)\$)")
+CITE_RE = re.compile(r"\[\^\d+\]")
+# Private-use separator. render() turns it into <br> after MarkdownIt, which has html disabled.
+BR = "\uE000"
 PLAIN_CITE_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 _CITE_SKIP_TAGS = {"code", "pre", "code-block"}
 
@@ -42,20 +46,18 @@ def extract(html: str) -> str:
         log.warning("prose has bracket citations but Gemini attached no source chips; leaving them unlinked")
 
     lists = soup.select_one("deep-research-source-lists")
-    used = _sources(lists, "used-sources") if lists is not None else []
-    blocks = _blocks(report)
-    if not used:
-        blocks = [re.sub(r"\[\^(\d+)\]", r"[\1]", b) for b in blocks]
+    used = _sources(lists, "used-sources", keep_linkless=True) if lists is not None else []
+    blocks = _blocks(report, footnote=bool(used))
     parts = [_front_matter(soup, report), *blocks]
 
     if lists is not None:
         unused = _sources(lists, "unused-sources")
         if unused:
             parts.append("## Sources consulted (not cited)")
-            parts.append("\n".join(f"- {_link(s)} ({s.domain})" for s in unused))
+            parts.append("\n".join(f"- {_source_line(s)}" for s in unused))
         if used:
             parts.append("## Sources")
-            parts.append("\n".join(f"[^{i}]: {_link(s)} ({s.domain})" for i, s in enumerate(used, 1)))
+            parts.append("\n".join(f"[^{i}]: {_source_line(s)}" for i, s in enumerate(used, 1)))
     return "\n\n".join(p for p in parts if p) + "\n"
 
 
@@ -77,22 +79,37 @@ def _front_matter(soup: BeautifulSoup, report: Tag) -> str:
     return "---\n" + "\n".join(lines) + "\n---" if lines else ""
 
 
-def _sources(lists: Tag, cls: str) -> list[Source]:
+def _sources(lists: Tag, cls: str, keep_linkless: bool = False) -> list[Source]:
     container = lists.select_one(f".source-list.{cls}")
     if container is None:
         return []
     out = []
     for item in container.select("browse-web-item"):
         a = item.select_one("a[href]")
-        if a is None:
-            log.warning("source item without link: %s", _collapse(item.get_text(" "))[:80])
-            continue
         domain = item.select_one("[data-test-id=domain-name]")
         title = item.select_one("[data-test-id=sub-title]")
         domain_text = _collapse(domain.get_text(" ")) if domain else ""
-        out.append(Source(title=_collapse(title.get_text(" ")) if title else domain_text or a["href"],
-                          url=a["href"], domain=domain_text))
+        title_text = _collapse(title.get_text(" ")) if title else ""
+        if a is None:
+            log.warning("source item without link: %s", _collapse(item.get_text(" "))[:80])
+            if keep_linkless:
+                out.append(Source(title=title_text or domain_text or "source", url="", domain=domain_text))
+            continue
+        out.append(Source(title=title_text or domain_text or a["href"], url=a["href"], domain=domain_text))
     return out
+
+
+def http_href(url: str) -> str | None:
+    """Return url when its scheme is http or https and it can be an href."""
+    if not isinstance(url, str):
+        return None
+    candidate = url.strip()
+    if not candidate or re.search(r"[\s<>]", candidate):
+        return None
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return candidate
 
 
 def has_plain_brackets(node) -> bool:
@@ -118,10 +135,48 @@ def _cite_text_excluded(text: NavigableString) -> bool:
     return False
 
 
+def _destination(url: str) -> str | None:
+    href = http_href(url)
+    if href is None:
+        return None
+    if re.search(r"[()]", href):
+        return f"<{href}>"
+    return href
+
+
+def _link_label(text: str) -> str:
+    """Escape a raw label. Prose keeps literal [n]; labels must not close the link or open HTML."""
+    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("<", "\\<")
+
+
+def _md_plain(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("<", "\\<")
+
+
+def _guard_link_text(text: str) -> str:
+    """Escape ] in pre-rendered link text, leaving [^n] closers in place."""
+    cites: list[str] = []
+
+    def hold(m: re.Match) -> str:
+        cites.append(m.group(0))
+        return f"\uE001{len(cites) - 1}\uE001"
+
+    protected = CITE_RE.sub(hold, text).replace("]", "\\]")
+    for i, cite in enumerate(cites):
+        protected = protected.replace(f"\uE001{i}\uE001", cite)
+    return protected
+
+
 def _link(s: Source) -> str:
-    text = s.title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-    url = s.url if not re.search(r"[\s()<>]", s.url) else f"<{s.url}>"
-    return f"[{text}]({url})"
+    text = _link_label(s.title)
+    dest = _destination(s.url)
+    if dest is None:
+        return text
+    return f"[{text}]({dest})"
+
+
+def _source_line(s: Source) -> str:
+    return f"{_link(s)} ({_md_plain(s.domain)})"
 
 
 # --- block rendering ---
@@ -141,7 +196,7 @@ def _is_block(node: Tag) -> bool:
     return node.find(BLOCK_TAGS) is not None
 
 
-def _blocks(node: Tag) -> list[str]:
+def _blocks(node: Tag, footnote: bool) -> list[str]:
     out: list[str] = []
     buf: list[str] = []
 
@@ -156,26 +211,31 @@ def _blocks(node: Tag) -> list[str]:
             buf.append(_text(child))
         elif isinstance(child, Tag) and not _is_skipped(child) and _is_block(child):
             flush()
-            out.extend(_block(child))
+            out.extend(_block(child, footnote))
         elif isinstance(child, Tag):
-            buf.append(_inline(child))
+            buf.append(_inline(child, footnote))
     flush()
     return out
 
 
-def _block(node: Tag) -> list[str]:
+def _tex(raw: str) -> str:
+    """Escape a bare $ so data-math cannot close the delimiter around it."""
+    return re.sub(r"(?<!\\)\$", r"\\$", raw.strip())
+
+
+def _block(node: Tag, footnote: bool) -> list[str]:
     name = node.name
     classes = node.get("class") or []
     if "math-block" in classes:
-        return [f"$$\n{node['data-math'].strip()}\n$$"]
+        return [f"$$\n{_tex(node['data-math'])}\n$$"]
     if re.fullmatch(r"h[1-6]", name):
-        return [f"{'#' * int(name[1])} {_collapse(_inline_children(node))}"]
+        return [f"{'#' * int(name[1])} {_collapse(_inline_children(node, footnote))}"]
     if name == "p":
-        return _blocks(node)
+        return _blocks(node, footnote)
     if name in ("ul", "ol"):
-        return [_list(node)]
+        return [_list(node, footnote)]
     if name == "table":
-        return [_table(node)]
+        return [_table(node, footnote)]
     if name == "code-block":
         return [_code_block(node)]
     if name == "pre":
@@ -183,21 +243,21 @@ def _block(node: Tag) -> list[str]:
     if name == "hr":
         return ["---"]
     if name == "blockquote":
-        inner = "\n\n".join(_blocks(node))
+        inner = "\n\n".join(_blocks(node, footnote))
         return ["\n".join("> " + l if l else ">" for l in inner.splitlines())]
     if name not in TRANSPARENT_TAGS:
         log.warning("unknown block tag <%s>, rendering children", name)
-    return _blocks(node)
+    return _blocks(node, footnote)
 
 
-def _list(node: Tag) -> str:
+def _list(node: Tag, footnote: bool) -> str:
     ordered = node.name == "ol"
     start = int(node.get("start") or 1)
     items = []
     for i, li in enumerate(node.find_all("li", recursive=False)):
         marker = f"{start + i}. " if ordered else "- "
         pad = " " * len(marker)
-        parts = _blocks(li) or [""]
+        parts = _blocks(li, footnote) or [""]
         body = "\n\n".join(parts)
         lines = body.splitlines() or [""]
         items.append(marker + lines[0] + "".join("\n" + (pad + l if l else "") for l in lines[1:]))
@@ -205,26 +265,31 @@ def _list(node: Tag) -> str:
     return ("\n\n" if loose else "\n").join(items)
 
 
-def _table(node: Tag) -> str:
+def _table(node: Tag, footnote: bool) -> str:
+    trs = node.find_all("tr")
     rows = []
-    for tr in node.find_all("tr"):
-        cells = [_cell(td) for td in tr.find_all(["th", "td"], recursive=False)]
+    for tr in trs:
+        cells = [_cell(td, footnote) for td in tr.find_all(["th", "td"], recursive=False)]
         rows.append(cells)
     if not rows:
         return ""
     width = max(len(r) for r in rows)
     rows = [r + [""] * (width - len(r)) for r in rows]
-    lines = ["| " + " | ".join(rows[0]) + " |", "|" + " --- |" * width]
-    lines += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+    if trs[0].find("th", recursive=False):
+        header, body = rows[0], rows[1:]
+    else:
+        header, body = [""] * width, rows
+    lines = ["| " + " | ".join(header) + " |", "|" + " --- |" * width]
+    lines += ["| " + " | ".join(r) + " |" for r in body]
     return "\n".join(lines)
 
 
-def _cell(td: Tag) -> str:
+def _cell(td: Tag, footnote: bool) -> str:
     parts = []
-    for block in _blocks(td):
+    for block in _blocks(td, footnote):
         block = re.sub(r"\$\$\n(.*?)\n\$\$", lambda m: f"${m.group(1)}$", block, flags=re.S)
         parts.append(_collapse(block.replace("\n", " ")))
-    pieces = INLINE_MATH_RE.split("<br>".join(parts))
+    pieces = INLINE_MATH_RE.split(BR.join(parts))
     return "".join(p.replace("|", "\\vert{}") if i % 2 else p.replace("|", "\\|") for i, p in enumerate(pieces))
 
 
@@ -244,42 +309,50 @@ def _fence(code: str, lang: str) -> str:
 
 # --- inline rendering ---
 
-def _inline_children(node: Tag) -> str:
+def _cite(raw: str, footnote: bool) -> str:
+    if not re.fullmatch(r"\d+", raw):
+        return ""
+    return f"[^{raw}]" if footnote else f"[{raw}]"
+
+
+def _inline_children(node: Tag, footnote: bool) -> str:
     out = []
     for child in node.children:
         if isinstance(child, NavigableString):
             out.append(_text(child))
         elif isinstance(child, Tag):
-            out.append(_inline(child))
+            out.append(_inline(child, footnote))
     return "".join(out)
 
 
-def _inline(node: Tag) -> str:
+def _inline(node: Tag, footnote: bool) -> str:
     if _is_skipped(node):
         return ""
     name = node.name
     classes = node.get("class") or []
     if "math-inline" in classes or "math-block" in classes:
-        return f"${node['data-math'].strip()}$"
+        return f"${_tex(node['data-math'])}$"
     if name == "source-footnote":
         sup = node.find("sup", attrs={"data-turn-source-index": True})
-        return f"[^{sup['data-turn-source-index']}]" if sup else ""
+        return _cite(str(sup["data-turn-source-index"]), footnote) if sup else ""
     if name == "sup" and node.get("data-turn-source-index"):
-        return f"[^{node['data-turn-source-index']}]"
+        return _cite(str(node["data-turn-source-index"]), footnote)
     if name in ("b", "strong"):
-        return _wrap("**", _inline_children(node))
+        return _wrap("**", _inline_children(node, footnote))
     if name in ("i", "em"):
-        return _wrap("*", _inline_children(node))
+        return _wrap("*", _inline_children(node, footnote))
     if name == "code":
         return _code_span(node.get_text())
     if name == "a" and node.get("href"):
-        text = _collapse(_inline_children(node)) or node["href"]
-        return f"[{text}]({node['href']})"
+        inner = _collapse(_inline_children(node, footnote))
+        text = _guard_link_text(inner) if inner else _link_label(node["href"])
+        dest = _destination(node["href"])
+        return f"[{text}]({dest})" if dest else text
     if name == "br":
-        return "<br>"
+        return BR
     if name not in TRANSPARENT_TAGS:
         log.warning("unknown inline tag <%s>, rendering children", name)
-    return _inline_children(node)
+    return _inline_children(node, footnote)
 
 
 def _wrap(marker: str, s: str) -> str:
@@ -300,7 +373,8 @@ def _code_span(text: str) -> str:
 
 
 def _text(s: NavigableString) -> str:
-    return TEXT_ESCAPE.sub(r"\\\1", re.sub(r"\s+", " ", str(s)))
+    text = TEXT_ESCAPE.sub(r"\\\1", re.sub(r"\s+", " ", str(s)))
+    return text.replace("![", "!\\[")
 
 
 def _collapse(s: str) -> str:

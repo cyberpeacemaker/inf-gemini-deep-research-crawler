@@ -69,6 +69,22 @@ def test_escaping_and_url_encoding(tmp_path):
     assert soup.select_one("li.topic h2 a")["href"] == "has%20space/report.html"
 
 
+def test_untrusted_count_and_scheme(tmp_path):
+    d = tmp_path / "abc"
+    d.mkdir()
+    (d / "report.md").write_text(
+        '---\nsource_url: "javascript:alert(1)"\ntitle: "T"\n---\n\n# T\n', encoding="utf-8")
+    (d / "meta.json").write_text(
+        json.dumps({"counts": {"sources_used": "<img src=x onerror=alert(1)>"}}), encoding="utf-8")
+    page = render_index(collect(tmp_path))
+    assert "<img" not in page
+    assert "&lt;img" in page
+    soup = BeautifulSoup(page, "lxml")
+    assert soup.find("img") is None
+    assert not soup.select("[onerror]")
+    assert not any(a["href"].lower().startswith("javascript:") for a in soup.select("a[href]"))
+
+
 def test_offline(tmp_path):
     topic(tmp_path, "aaa")
     soup = soup_of(tmp_path)

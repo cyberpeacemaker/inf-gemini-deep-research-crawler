@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from urllib.parse import quote
 
+from gemini_research.extract import http_href
 from gemini_research.render import ASSETS, _split_front_matter
 
 log = logging.getLogger(__name__)
@@ -59,9 +60,13 @@ def render_index(entries: list[dict]) -> str:
         if e["captured_at"]:
             info.append(esc(e["captured_at"][:10]))
         if "sources_used" in e["counts"]:
-            info.append(f"{e['counts']['sources_used']} sources")
+            info.append(f"{esc(str(e['counts']['sources_used']))} sources")
         if e["source_url"]:
-            info.append(f'<a href="{esc(e["source_url"])}" target="_blank" rel="noopener">Gemini</a>')
+            href = http_href(str(e["source_url"]))
+            if href:
+                info.append(f'<a href="{esc(href)}" target="_blank" rel="noopener">Gemini</a>')
+            else:
+                info.append(esc(str(e["source_url"])))
         full = f'<p class="full">{esc(e["title"])}</p>' if e["title"] and e["title"] != e["label"] else ""
         items.append(
             f'<li class="topic"><h2><a href="{quote(e["id"])}/report.html">{esc(e["label"])}</a></h2>'
