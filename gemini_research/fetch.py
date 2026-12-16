@@ -66,7 +66,7 @@ def classify_page(final_url: str, html: str) -> str:
 SOURCE_PROBE_JS = r"""() => {
   const report = document.querySelector('#extended-response-markdown-content');
   const used = document.querySelectorAll('deep-research-source-lists .used-sources browse-web-item a[href]').length;
-  if (!report) return {max_index: null, used, plain: false};
+  if (!report) return {max_index: null, used, plain: false, bib: false};
   const idx = [...report.querySelectorAll('sup[data-turn-source-index]')]
     .map(s => +s.getAttribute('data-turn-source-index'))
     .filter(n => Number.isFinite(n));
@@ -82,15 +82,24 @@ SOURCE_PROBE_JS = r"""() => {
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     if (!excluded(n) && re.test(n.nodeValue)) { plain = true; break; }
   }
-  return {max_index: idx.length ? Math.max(...idx) : null, used, plain};
+  let bib = false;
+  for (const h of report.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+    if ((h.textContent || '').replace(/\s+/g, ' ').trim() !== 'Sources') continue;
+    let text = '';
+    for (let el = h.nextElementSibling; el && !/^H[1-6]$/.test(el.tagName); el = el.nextElementSibling) {
+      text += ' ' + (el.textContent || '');
+    }
+    if (/\[\d+\]\s+https?:\/\/\S+:\s+\S/.test(text)) { bib = true; break; }
+  }
+  return {max_index: idx.length ? Math.max(...idx) : null, used, plain, bib};
 }"""
 SOURCE_WAIT_S = 30
 
 
-def sources_ready(max_index: int | None, used: int, plain: bool) -> bool:
-    """Ready when the used list covers the highest chip, or there is nothing to bind."""
+def sources_ready(max_index: int | None, used: int, plain: bool, bib: bool = False) -> bool:
+    """Ready when chips are covered, the report lists `[n] https://…` itself, or nothing needs binding."""
     if max_index is None:
-        return not plain
+        return (not plain) or bib
     return used >= max_index
 
 
@@ -100,6 +109,7 @@ def _probe_signature(last: dict) -> tuple:
         None if max_index is None else int(max_index),
         int(last.get("used") or 0),
         bool(last.get("plain")),
+        bool(last.get("bib")),
     )
 
 
@@ -125,7 +135,8 @@ def _wait_for_sources(page, timeout_s: float = SOURCE_WAIT_S, now=None, sleep=No
         pause(200)
     elapsed = now() - started
     if ready:
-        print(f"sources ready in {elapsed:.1f}s", file=sys.stderr)
+        label = "bibliography" if signature[0] is None and signature[3] else "sources"
+        print(f"{label} ready in {elapsed:.1f}s", file=sys.stderr)
         return
     if last.get("max_index") is None and last.get("plain"):
         print("warning: prose has bracket citations but Gemini attached no source chips; "

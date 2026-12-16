@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
@@ -33,6 +33,16 @@ class Source:
     title: str
     url: str
     domain: str
+    note: str = ""
+
+
+# [n] https://host/path: note   repeated in one Sources block. Note stops before the next entry.
+_BIB_ENTRY_RE = re.compile(
+    r"\[(\d+)\]\s+(https?://[^\s]+?):\s+(\S.*?)(?=\s+\[\d+\]\s+https?://|$)"
+)
+_BIB_HEADING_RE = re.compile(r"#{1,6} Sources")
+_BIB_BLOCK_RE = re.compile(r"(?:[-*]\s+)?\[\d+\] https?://")
+_CITE_SPLIT_RE = re.compile(r"(`+[^`]*`+|\$\$(?:\\.|[^$])+?\$\$|\$(?:\\.|[^$\\])+?\$)")
 
 
 def extract(html: str) -> str:
@@ -42,12 +52,17 @@ def extract(html: str) -> str:
         raise ValueError(f"{REPORT_SELECTOR} not found")
     for comment in report.find_all(string=lambda s: isinstance(s, Comment)):
         comment.extract()
-    if not report.select("source-footnote, sup[data-turn-source-index]") and has_plain_brackets(report):
-        log.warning("prose has bracket citations but Gemini attached no source chips; leaving them unlinked")
-
+    chips = report.select("source-footnote, sup[data-turn-source-index]")
     lists = soup.select_one("deep-research-source-lists")
     used = _sources(lists, "used-sources", keep_linkless=True) if lists is not None else []
+    # Chips and the used-sources list are Gemini's binding. The prose Sources list is a fallback.
+    bib = {} if chips or used else prose_bibliography(report)
+    if not chips and not used and not bib and has_plain_brackets(report):
+        log.warning("prose has bracket citations but Gemini attached no source chips; leaving them unlinked")
+
     blocks = _blocks(report, footnote=bool(used))
+    if bib:
+        blocks = _apply_bibliography(blocks, bib)
     parts = [_front_matter(soup, report), *blocks]
 
     if lists is not None:
@@ -58,6 +73,9 @@ def extract(html: str) -> str:
         if used:
             parts.append("## Sources")
             parts.append("\n".join(f"[^{i}]: {_source_line(s)}" for i, s in enumerate(used, 1)))
+    if bib:
+        parts.append("## Sources")
+        parts.append(_bib_definitions(bib))
     return "\n\n".join(p for p in parts if p) + "\n"
 
 
@@ -110,6 +128,84 @@ def http_href(url: str) -> str | None:
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return None
     return candidate
+
+
+def prose_bibliography(report: Tag) -> dict[int, Source]:
+    """Map `[n] https://…: note` entries under a heading whose text is exactly Sources."""
+    found: dict[int, Source] = {}
+    for heading in report.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
+        if _collapse(heading.get_text(" ")) != "Sources":
+            continue
+        chunks = []
+        sib = heading.find_next_sibling()
+        while isinstance(sib, Tag) and not re.fullmatch(r"h[1-6]", sib.name or ""):
+            chunks.append(sib.get_text(" "))
+            sib = sib.find_next_sibling()
+        found = _parse_bib(_collapse(" ".join(chunks)))
+        if found:
+            return found
+    return found
+
+
+def _parse_bib(text: str) -> dict[int, Source]:
+    out: dict[int, Source] = {}
+    for num, url, note in _BIB_ENTRY_RE.findall(text):
+        n = int(num)
+        href = http_href(url)
+        if href is None or n in out:
+            continue
+        domain = urlparse(href).netloc.removeprefix("www.")
+        name = unquote(urlparse(href).path.rstrip("/").rsplit("/", 1)[-1])
+        out[n] = Source(title=name or domain or href, url=href, domain=domain, note=_collapse(note))
+    return out
+
+
+def _apply_bibliography(blocks: list[str], bib: dict[int, Source]) -> list[str]:
+    keys = set(bib)
+    out = []
+    i = 0
+    while i < len(blocks):
+        nxt = blocks[i + 1] if i + 1 < len(blocks) else ""
+        if _BIB_HEADING_RE.fullmatch(blocks[i]) and _BIB_BLOCK_RE.match(nxt):
+            i += 1
+            while i < len(blocks) and not blocks[i].startswith("#"):
+                i += 1
+            continue
+        out.append(_link_cites(blocks[i], keys))
+        i += 1
+    return out
+
+
+def _link_cites(text: str, keys: set[int]) -> str:
+    if text.startswith("```") or text.startswith("$$"):
+        return text
+    parts = _CITE_SPLIT_RE.split(text)
+
+    def repl(m: re.Match) -> str:
+        nums = [int(n) for n in re.split(r"\s*,\s*", m.group(1))]
+        if any(n not in keys for n in nums):
+            return m.group(0)
+        return "".join(f"[^{n}]" for n in nums)
+
+    return "".join(part if i % 2 else PLAIN_CITE_RE.sub(repl, part) for i, part in enumerate(parts))
+
+
+def _bib_label(text: str) -> str:
+    escaped = TEXT_ESCAPE.sub(r"\\\1", text).replace("![", "!\\[")
+    return escaped.replace("[", "\\[").replace("]", "\\]")
+
+
+def _bib_definitions(bib: dict[int, Source]) -> str:
+    lines = []
+    for n in sorted(bib):
+        s = bib[n]
+        dest = _destination(s.url)
+        linked = f"[{_bib_label(s.title)}]({dest})" if dest else _bib_label(s.title)
+        line = f"[^{n}]: {linked} ({_md_plain(s.domain)})"
+        if s.note:
+            line += " " + _bib_label(s.note)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def has_plain_brackets(node) -> bool:

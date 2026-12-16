@@ -54,6 +54,7 @@ def test_sources_ready_uses_max_index_not_chip_count():
     assert sources_ready(42, 42, True)  # chips covered; plain brackets do not delay
     assert sources_ready(None, 146, False)  # no chips and no brackets
     assert not sources_ready(None, 0, True)  # unbound prose brackets
+    assert sources_ready(None, 0, True, True)  # report lists [n] https://… itself
     assert not sources_ready(10, 3, False)  # chips waiting on the used list
 
 
@@ -99,6 +100,11 @@ def test_source_wait_debounce(capsys):
     _wait_for_sources(page, timeout_s=1, now=_Clock(0, 10), sleep=lambda ms: None)
     assert page.n == 1
     assert "sources ready" not in capsys.readouterr().err
+
+    bib = {"max_index": None, "used": 0, "plain": True, "bib": True}
+    page = _ProbePage([bib, bib])
+    _wait_for_sources(page, timeout_s=5, now=_Clock(0, 0, 0.4), sleep=lambda ms: None)
+    assert "bibliography ready" in capsys.readouterr().err
 
 
 class _Page:
@@ -194,5 +200,6 @@ def test_launch_failure_is_fetch_error(monkeypatch, tmp_path):
 
 def test_probe_js_does_not_decide_readiness():
     assert "used >=" not in SOURCE_PROBE_JS
+    assert "bib" in SOURCE_PROBE_JS
     for piece in ("code", "pre", "code-block", ".katex", "[data-math]"):
         assert piece in SOURCE_PROBE_JS

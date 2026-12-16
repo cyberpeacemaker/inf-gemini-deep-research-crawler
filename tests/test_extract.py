@@ -4,6 +4,7 @@ from collections import Counter
 from bs4 import BeautifulSoup
 
 from gemini_research.extract import extract, has_plain_brackets
+from gemini_research.render import render
 
 UI_STRINGS = ["Learn More", "Code snippet", "Download code", "Copy code", "Opens in a new window"]
 LEAKS = ["katex", "hljs", "source-footnote", "sources-carousel", "<!--", "&lt;", "&gt;", "&amp;", "Learn More",
@@ -221,6 +222,72 @@ def test_unbound_brackets_stay_unlinked(caplog):
     with caplog.at_level("WARNING", logger="gemini_research.extract"):
         extract(chipped)
     assert not caplog.records, [r.getMessage() for r in caplog.records]
+
+
+def test_prose_bibliography_links_matching_brackets(caplog):
+    html = """<div id="extended-response-markdown-content">
+      <p>Claim [1, 2] and <code>[1]</code> and [1, 9].</p>
+      <p><span class="math-inline" data-math="[1]"></span></p>
+      <pre><code>[1] keep</code></pre>
+      <h2>Consulted</h2>
+      <ul><li><p>https://example.com/note (mirror)</p></li></ul>
+      <h2>Sources</h2>
+      <p>[1] https://example.com/a: Alpha &lt;img src=x onerror=alert(1)&gt;.
+         [2] https://example.com/b_c: Beta [9] mention.
+         [3] https://example.com/&lt;x&gt;: dropped.</p>
+    </div>"""
+    with caplog.at_level("WARNING", logger="gemini_research.extract"):
+        md = extract(html)
+    assert not caplog.records, [r.getMessage() for r in caplog.records]
+    assert "Claim [^1][^2] and `[1]` and [1, 9]." in md
+    assert "$[1]$" in md
+    assert "```\n[1] keep\n```" in md
+    assert "https://example.com/note" in md
+    assert "example.com/<x>" not in md and "example.com/&lt;x&gt;" not in md
+    assert md.count("https://example.com/a") == 1
+    assert "](https://example.com/b_c)" in md
+    assert "[^1]: " in md and "[^2]: " in md
+    assert "[^3]" not in md and "[^9]" not in md
+    assert "\\<img src=x onerror=alert(1)>" in md
+    page = render(md)
+    assert '<sup class="cite"><a href="#src-1">1</a></sup>' in page
+    assert '<sup class="cite"><a href="#src-2">2</a></sup>' in page
+    sources = page.split('<ol class="sources">', 1)[1].split("</ol>", 1)[0]
+    assert "<img" not in sources
+    assert "onerror=alert(1)" in sources
+
+
+def test_sources_heading_without_urls_stays_plain(caplog):
+    html = """<div id="extended-response-markdown-content">
+      <p>Claim [1].</p>
+      <h2>Sources</h2>
+      <p>No numbered urls here.</p>
+    </div>"""
+    with caplog.at_level("WARNING", logger="gemini_research.extract"):
+        md = extract(html)
+    assert "Claim [1]." in md
+    assert "[^" not in md
+    assert "No numbered urls here." in md
+    assert any("no source chips" in r.getMessage() for r in caplog.records)
+
+
+def test_used_sources_win_over_prose_bibliography():
+    html = """<div id="extended-response-markdown-content">
+      <p>Claim [1].</p>
+      <h2>Sources</h2>
+      <p>[1] https://example.com/prose: From the paragraph.</p>
+    </div>
+    <deep-research-source-lists><div class="source-list used-sources">
+      <browse-web-item><a href="https://example.com/used"></a>
+        <span data-test-id="sub-title">Used page</span>
+        <span data-test-id="domain-name">example.com</span>
+      </browse-web-item>
+    </div></deep-research-source-lists>"""
+    md = extract(html)
+    assert "https://example.com/used" in md
+    assert "https://example.com/prose" in md
+    assert "Claim [1]." in md
+    assert "[^1]: " in md
 
 
 def test_hostile_source_text_is_escaped():
